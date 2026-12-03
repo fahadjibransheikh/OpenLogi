@@ -35,6 +35,21 @@ func axChildren(_ e: AXUIElement) -> [AXUIElement] {
     (axAttr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? []
 }
 
+/// Whether the window holding `e` is on screen and not transparent. Droppy keeps
+/// the ring's window, hidden, after the ring closes, so the element alone is
+/// no proof that the ring is open.
+func axWindowShown(_ e: AXUIElement, pid: pid_t) -> Bool {
+    guard let w = axAttr(e, kAXWindowAttribute), let wf = axFrame(w as! AXUIElement) else { return false }
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+    return list.contains { info in
+        guard (info[kCGWindowOwnerPID as String] as? pid_t) == pid,
+              ((info[kCGWindowAlpha as String] as? Double) ?? 0) > 0,
+              let b = info[kCGWindowBounds as String] as! CFDictionary?,
+              let f = CGRect(dictionaryRepresentation: b) else { return false }
+        return f.integral == wf.integral
+    }
+}
+
 func findRing(in e: AXUIElement, depth: Int = 0) -> AXUIElement? {
     if (axAttr(e, kAXDescriptionAttribute) as? String) == ringLabel { return e }
     guard depth < 4 else { return nil }
@@ -127,6 +142,7 @@ final class Buzzer {
 
 final class Tracker {
     private var app: AXUIElement?
+    private var pid: pid_t = 0
     private var ring: AXUIElement?
     private var layout: Layout?
     private var frame: CGRect?
@@ -138,7 +154,8 @@ final class Tracker {
     private func droppy() -> AXUIElement? {
         if let app { return app }
         guard let a = NSRunningApplication.runningApplications(withBundleIdentifier: droppyBundle).first else { return nil }
-        app = AXUIElementCreateApplication(a.processIdentifier)
+        pid = a.processIdentifier
+        app = AXUIElementCreateApplication(pid)
         return app
     }
 
@@ -154,15 +171,18 @@ final class Tracker {
         lastCheck = now
         if let ring {
             // A vanished element has no frame: the ring closed.
-            frame = axFrame(ring)
-            if frame == nil { closeRing() } else if layout == nil { readLayout() }
+            frame = axWindowShown(ring, pid: pid) ? axFrame(ring) : nil
+            if frame == nil { if verbose { print("ring closed") }; closeRing() } else if layout == nil { readLayout() }
             return
         }
         guard let app = droppy() else { if verbose { print("droppy not running") }; return }
         let windows = (axAttr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
         if verbose && windows.count != lastWindowCount { print("droppy windows: \(windows.count)"); lastWindowCount = windows.count }
         for w in (axAttr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
-            if let r = findRing(in: w) { ring = r; readLayout(); return }
+            if let r = findRing(in: w) {
+                guard axWindowShown(r, pid: pid) else { if verbose { print("ring element present, window hidden") }; continue }
+                ring = r; readLayout(); return
+            }
         }
     }
 
